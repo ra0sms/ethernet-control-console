@@ -40,6 +40,8 @@
 
 uint8_t stat;
 uint8_t w5500_present = 0;
+uint32_t w5500_reinit_count = 0;
+char w5500_reinit_reason[48] = "none";
 uint32_t socket_active_since = 0;
 char g_http_user[32] = "admin";
 char g_http_pass[32] = "password";
@@ -778,6 +780,12 @@ void ShowNetworkInfo(void)
 
     printf("HTTP Auth: %s / %s\r\n", g_http_user, g_http_pass);
     printf("Last reset: %s\r\n", reset_cause);
+    printf("W5500 re-inits: %lu (last: %s)\r\n",
+           (unsigned long)w5500_reinit_count, w5500_reinit_reason);
+    if (w5500_present) {
+        uint8_t phy = getPHYCFGR();
+        printf("Link: %s\r\n", (phy & PHYCFGR_LNK_ON) ? "up" : "down");
+    }
 }
 
 void ProcessSetCommand(char* args)
@@ -1111,9 +1119,9 @@ void ensure_socket_closed(uint8_t sock) {
 
 void ResetW5500(void) {
     HAL_GPIO_WritePin(SPI1_RST_GPIO_Port, SPI1_RST_Pin, GPIO_PIN_RESET);
-    HAL_Delay(2);
+    HAL_Delay(10);
     HAL_GPIO_WritePin(SPI1_RST_GPIO_Port, SPI1_RST_Pin, GPIO_PIN_SET);
-    HAL_Delay(2);
+    HAL_Delay(50);
     reg_wizchip_cs_cbfunc(W5500_Select, W5500_Unselect);
     reg_wizchip_spi_cbfunc(W5500_ReadByte, W5500_WriteByte);
     reg_wizchip_spiburst_cbfunc(W5500_ReadBuff, W5500_WriteBuff);
@@ -1157,6 +1165,46 @@ void CheckW5500(void) {
         last_w5500_check = now;
         return;
     }
+
+    // W5500 can reset itself on a supply/EMI glitch: VERSIONR stays 0x04 but
+    // IP/MAC/mask/gateway return to zeros, so it stops answering ping and HTTP.
+    // Compare its registers with our settings and re-init on mismatch.
+    uint8_t ip[4], sn[4], gw[4], mac[6];
+    getSIPR(ip);
+    getSUBR(sn);
+    getGAR(gw);
+    getSHAR(mac);
+    uint8_t mr = getMR();
+    const char* reason = NULL;
+    if (memcmp(ip, gWIZNETINFO.ip, 4) || memcmp(sn, gWIZNETINFO.sn, 4) ||
+        memcmp(gw, gWIZNETINFO.gw, 4) || memcmp(mac, gWIZNETINFO.mac, 6)) {
+        reason = "network config lost";
+    } else if (mr != 0x00) {
+        reason = "mode register changed";
+    }
+
+    // PHY stuck without link (or cable unplugged): hardware reset once a minute
+    static uint32_t link_down_since = 0;
+    if (getPHYCFGR() & PHYCFGR_LNK_ON) {
+        link_down_since = 0;
+    } else if (link_down_since == 0) {
+        link_down_since = now;
+    } else if (!reason && now - link_down_since > 60000) {
+        reason = "no link for 60 s";
+        link_down_since = now;
+    }
+
+    if (reason) {
+        printf("W5500 %s (IP %d.%d.%d.%d, MR=0x%02X), re-initializing...\r\n",
+               reason, ip[0], ip[1], ip[2], ip[3], mr);
+        ResetW5500();
+        w5500_reinit_count++;
+        snprintf(w5500_reinit_reason, sizeof(w5500_reinit_reason), "%s", reason);
+        socket_active_since = 0;
+        last_w5500_check = now;
+        return;
+    }
+
     uint8_t status = getSn_SR(HTTP_SOCKET);
     switch (status) {
         case SOCK_LISTEN:
